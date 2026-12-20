@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LAS VEGAS REAL-TIME COMMUTE & TRAFFIC ALERT BOT (V6)
+LAS VEGAS REAL-TIME COMMUTE & TRAFFIC ALERT BOT (V7)
 - TomTom Orbis Maps V2 Incidents (present + future), Reverse Geocode v2 & Geocode v2
 - Dual TomTom Orbis Maps V3 Commute Watchers:
     * Outbound (Home -> Work): Mon-Fri 4:00 PM PT alert (4:30 PM PT baseline)
@@ -8,10 +8,12 @@ LAS VEGAS REAL-TIME COMMUTE & TRAFFIC ALERT BOT (V6)
 - Private Discord DM delivery with <@user_id> mention (auto-fallback to channel on DM block)
 - Pinned CC-215 / Summerlin Pkwy waypoints (auto-reversed for return leg) + fastest-alt check
 - Orbis V2 Vector Flow Tile speed enrichment (prefers mainline over *_link ramps)
-- Robust Orbis V3 coordinate extraction + --dump-route diagnostic flag
+- Background discord.py Gateway presence thread (Online + dynamic All Clear status)
+- Automatic cleared-condition updates (edit/reply/both) with anti-flap miss threshold
 """
 
 import argparse
+import asyncio
 import io
 import json
 import logging
@@ -21,6 +23,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,6 +45,12 @@ try:
 except ImportError:
     MVT_AVAILABLE = False
 
+try:
+    import discord
+    DISCORD_PY_AVAILABLE = True
+except ImportError:
+    DISCORD_PY_AVAILABLE = False
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -55,6 +64,12 @@ SERVER_ID = os.getenv("SERVER_ID", "").strip()
 
 MENTION_USER_ID = os.getenv("MENTION_USER_ID", "1105681243867193444").strip()
 COMMUTE_DELIVERY = os.getenv("COMMUTE_DELIVERY", "dm").strip().lower()  # "dm" or "channel"
+BOT_STATUS_TEXT = os.getenv("BOT_STATUS_TEXT", "Las Vegas Traffic").strip()
+
+CLEAR_ALERT_MODE = os.getenv("CLEAR_ALERT_MODE", "edit").strip().lower()
+if CLEAR_ALERT_MODE not in {"edit", "reply", "both", "none"}:
+    CLEAR_ALERT_MODE = "edit"
+CLEAR_MISS_THRESHOLD = max(1, int(os.getenv("CLEAR_MISS_THRESHOLD", "2")))
 
 AZURE_CONN_STR = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip()
 AZURE_CONTAINER = os.getenv("AZURE_ALERTS_CONTAINER", "traffic-alerts-state").strip()
@@ -81,7 +96,7 @@ COMMUTE_DAYS = {
 }
 COMMUTE_WINDOW_END_HOUR = 18
 
-# Return (Work -> Home) — Tue-Sat early morning after Mon-Fri shifts
+# Return (Work -> Home) -- Tue-Sat early morning after Mon-Fri shifts
 RETURN_ALERT_TIME_PT = os.getenv("RETURN_ALERT_TIME_PT", "01:30").strip()
 RETURN_DEPART_TIME_PT = os.getenv("RETURN_DEPART_TIME_PT", "02:00").strip()
 RETURN_DAYS = {
@@ -128,6 +143,7 @@ COMMUTE_MAP_W = 640
 COMMUTE_MAP_H = 420
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_USER_AGENT = "DiscordBot (https://github.com/configurenv/lv-traffic-alerts, 7.0)"
 
 VEGAS_TZ = ZoneInfo("America/Los_Angeles")
 PEAK_START_HOUR = 6
@@ -143,6 +159,13 @@ REVGEO_MIN_INTERVAL_SEC = 0.25
 KMH_TO_MPH = 0.621371
 
 _last_revgeo_ts = 0.0
+
+# Gateway presence thread state (guarded by _presence_lock)
+_presence_lock = threading.Lock()
+_discord_client = None
+_discord_loop: asyncio.AbstractEventLoop | None = None
+_desired_presence_text: str = BOT_STATUS_TEXT
+_last_presence_text: str | None = None
 
 SEVERITY_RANK = {
     "unknown": 0,
@@ -207,6 +230,105 @@ logging.basicConfig(
 logging.getLogger("azure").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 log = logging.getLogger("lv-traffic-alerts")
+
+
+# ---------------------------------------------------------------------------
+# Discord Gateway Presence Thread (Online Status + Dynamic Clear Updates)
+# ---------------------------------------------------------------------------
+def _format_presence_text(active_count: int) -> str:
+    if active_count <= 0:
+        return f"{BOT_STATUS_TEXT} | All Clear"
+    if active_count == 1:
+        return f"{BOT_STATUS_TEXT} | 1 Active Alert"
+    return f"{BOT_STATUS_TEXT} | {active_count} Active Alerts"
+
+
+def update_presence_status(active_count: int) -> None:
+    """Thread-safely updates the Discord bot Watching status when alert counts change."""
+    global _desired_presence_text, _last_presence_text
+    status_text = _format_presence_text(active_count)
+
+    with _presence_lock:
+        _desired_presence_text = status_text
+        client = _discord_client
+        loop = _discord_loop
+        if client is None or loop is None or not client.is_ready():
+            return
+        if status_text == _last_presence_text:
+            return
+        _last_presence_text = status_text
+
+    async def _apply() -> None:
+        try:
+            activity = discord.Activity(type=discord.ActivityType.watching, name=status_text)
+            await client.change_presence(status=discord.Status.online, activity=activity)
+            log.info("Updated Discord presence -> Watching %s", status_text)
+        except Exception as exc:
+            log.debug("Failed to update Discord presence: %s", exc)
+
+    try:
+        asyncio.run_coroutine_threadsafe(_apply(), loop)
+    except Exception as exc:
+        log.debug("Presence update dispatch skipped: %s", exc)
+
+
+def start_presence_thread() -> None:
+    """Connects to the Discord Gateway in a daemon thread so the bot shows Online."""
+    if not DISCORD_PY_AVAILABLE:
+        log.warning("discord.py not installed; bot will post via REST and appear Offline.")
+        return
+
+    def _run() -> None:
+        async def _connect() -> None:
+            global _discord_client, _discord_loop, _last_presence_text
+            # Intents.none() avoids needing any privileged intents in the Developer Portal
+            intents = discord.Intents.none()
+            with _presence_lock:
+                initial_text = _desired_presence_text
+            activity = discord.Activity(
+                type=discord.ActivityType.watching,
+                name=initial_text,
+            )
+            client = discord.Client(
+                intents=intents,
+                status=discord.Status.online,
+                activity=activity,
+            )
+
+            @client.event
+            async def on_ready() -> None:
+                global _discord_client, _discord_loop, _last_presence_text
+                with _presence_lock:
+                    _discord_client = client
+                    _discord_loop = asyncio.get_running_loop()
+                    target_text = _desired_presence_text
+                    _last_presence_text = target_text
+                try:
+                    if target_text != initial_text:
+                        await client.change_presence(
+                            status=discord.Status.online,
+                            activity=discord.Activity(type=discord.ActivityType.watching, name=target_text),
+                        )
+                except Exception as exc:
+                    log.debug("Initial presence sync skipped: %s", exc)
+                log.info("Discord Gateway online as %s (Watching %s)", client.user, target_text)
+
+            try:
+                async with client:
+                    await client.start(DISCORD_TOKEN)
+            finally:
+                with _presence_lock:
+                    _discord_client = None
+                    _discord_loop = None
+                    _last_presence_text = None
+
+        try:
+            asyncio.run(_connect())
+        except Exception as exc:
+            log.warning("Discord Gateway presence stopped (REST alerts unaffected): %s", exc)
+
+    thread = threading.Thread(target=_run, name="discord-presence", daemon=True)
+    thread.start()
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +400,14 @@ def init_db() -> sqlite3.Connection:
             road_label    TEXT,
             first_seen    TEXT NOT NULL,
             last_seen     TEXT NOT NULL,
-            post_count    INTEGER NOT NULL DEFAULT 1
+            post_count    INTEGER NOT NULL DEFAULT 1,
+            channel_id    TEXT,
+            message_id    TEXT,
+            corridor      TEXT,
+            area_zip      TEXT,
+            miss_count    INTEGER NOT NULL DEFAULT 0,
+            is_cleared    INTEGER NOT NULL DEFAULT 0,
+            cleared_at    TEXT
         )
         """
     )
@@ -302,11 +431,25 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(geo_cache)").fetchall()}
-    if "street_name" not in cols:
+    gc_cols = {row[1] for row in conn.execute("PRAGMA table_info(geo_cache)").fetchall()}
+    if "street_name" not in gc_cols:
         conn.execute("ALTER TABLE geo_cache ADD COLUMN street_name TEXT")
-    if "municipality" not in cols:
+    if "municipality" not in gc_cols:
         conn.execute("ALTER TABLE geo_cache ADD COLUMN municipality TEXT")
+
+    si_cols = {row[1] for row in conn.execute("PRAGMA table_info(seen_incidents)").fetchall()}
+    for col_name, col_def in (
+        ("channel_id", "TEXT"),
+        ("message_id", "TEXT"),
+        ("corridor", "TEXT"),
+        ("area_zip", "TEXT"),
+        ("miss_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_cleared", "INTEGER NOT NULL DEFAULT 0"),
+        ("cleared_at", "TEXT"),
+    ):
+        if col_name not in si_cols:
+            conn.execute(f"ALTER TABLE seen_incidents ADD COLUMN {col_name} {col_def}")
+
     conn.execute("DELETE FROM geo_cache WHERE zip_code IS NULL OR zip_code = '' OR zip_code = 'Unknown'")
     conn.commit()
     return conn
@@ -783,7 +926,6 @@ def fetch_vector_flow_speed(session: requests.Session, lat: float, lon: float) -
                             min_d = d
             if min_d > 320.0:
                 continue
-            # Slight penalty for *_link ramps so nearby mainline arterials/freeways win ties
             penalty = 0.0 if road_cat in MAINLINE_CATS else 85.0
             score = min_d + penalty
             if score < best_score:
@@ -830,7 +972,6 @@ def fetch_orbis_routes_v3(
         "routeType": "fast",
         "traffic": traffic_mode,
     }
-    # TomTom Routing typically disallows alternatives alongside explicit waypoints
     if max_alternatives > 0 and not has_wps:
         body["maxPathAlternativeRoutes"] = max_alternatives
     if departure_iso:
@@ -845,7 +986,6 @@ def fetch_orbis_routes_v3(
     }
     resp = session.post(ORBIS_ROUTE_V3_URL, headers=headers, json=body, timeout=20)
 
-    # Retry once with Point-array waypoints format if MultiPoint is rejected
     if resp.status_code == 400 and has_wps and "waypoint" in resp.text.lower():
         log.warning("Orbis v3 MultiPoint waypoints rejected (%s); retrying array-of-Points format.", resp.text[:160])
         body["routePlanningLocations"]["waypoints"] = [
@@ -1075,6 +1215,20 @@ def format_active_age(start_s: str | None) -> str:
     if hours < 48:
         return f"{hours}h {mins % 60}m ago"
     return f"{hours // 24}d ago ({dt.astimezone(VEGAS_TZ).strftime('%b %d')})"
+
+
+def format_duration_between(start_iso: str | None, end_iso: str | None) -> str:
+    t0 = parse_iso_utc(start_iso)
+    t1 = parse_iso_utc(end_iso) or datetime.now(timezone.utc)
+    if t0 is None:
+        return "N/A"
+    mins = max(1, int((t1 - t0).total_seconds() // 60))
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem = divmod(mins, 60)
+    if hours < 48:
+        return f"{hours}h {rem}m"
+    return f"{hours // 24}d {hours % 24}h"
 
 
 def is_long_term_closure(props: dict) -> bool:
@@ -1358,11 +1512,11 @@ def send_morning_digest(
         ],
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    return post_discord_embed(session, embed, minimap_bytes=None, dry_run=dry_run)
+    return bool(post_discord_embed(session, embed, minimap_bytes=None, dry_run=dry_run))
 
 
 # ---------------------------------------------------------------------------
-# Discord REST v10 Delivery & Private DM Channel Helper
+# Discord REST v10 Delivery, DM Helper & Cleared-Condition Updaters
 # ---------------------------------------------------------------------------
 def get_or_create_dm_channel(session: requests.Session, conn: sqlite3.Connection, user_id: str) -> tuple[str | None, bool]:
     meta_k = f"dm_channel:{user_id}"
@@ -1375,7 +1529,7 @@ def get_or_create_dm_channel(session: requests.Session, conn: sqlite3.Connection
             headers={
                 "Authorization": f"Bot {DISCORD_TOKEN}",
                 "Content-Type": "application/json",
-                "User-Agent": "DiscordBot (https://github.com/configurenv/alerts, 6.0)",
+                "User-Agent": DISCORD_USER_AGENT,
             },
             json={"recipient_id": user_id},
             timeout=15,
@@ -1402,8 +1556,10 @@ def post_discord_embed(
     target_channel_id: str | None = None,
     content: str | None = None,
     allowed_mentions: dict | None = None,
+    message_reference: dict | None = None,
     dry_run: bool = False,
-) -> bool:
+) -> str | None:
+    """Posts a Discord embed and returns the created message ID (or None on failure)."""
     img_data = image_bytes if image_bytes is not None else minimap_bytes
     chan_id = target_channel_id or CHANNEL_ID
     if dry_run:
@@ -1411,12 +1567,12 @@ def post_discord_embed(
             "[DRY-RUN -> %s] %s | content=%s | img=%s",
             chan_id, embed["title"], content or "-", f"{len(img_data)}B" if img_data else "None",
         )
-        return True
+        return "dry-run"
 
     url = f"{DISCORD_API_BASE}/channels/{chan_id}/messages"
     headers = {
         "Authorization": f"Bot {DISCORD_TOKEN}",
-        "User-Agent": "DiscordBot (https://github.com/configurenv/alerts, 6.0)",
+        "User-Agent": DISCORD_USER_AGENT,
     }
 
     body: dict = {"embeds": [embed]}
@@ -1424,6 +1580,8 @@ def post_discord_embed(
         body["content"] = content
     if allowed_mentions is not None:
         body["allowed_mentions"] = allowed_mentions
+    if message_reference is not None:
+        body["message_reference"] = message_reference
 
     for _ in range(3):
         if img_data:
@@ -1445,15 +1603,255 @@ def post_discord_embed(
             )
 
         if resp.status_code in (200, 201):
-            return True
+            try:
+                msg_id = str(resp.json().get("id", "")).strip()
+                return msg_id or "posted"
+            except Exception:
+                return "posted"
         if resp.status_code == 429:
             retry_after = float(resp.json().get("retry_after", 2.0))
             log.warning("Discord rate limited; sleeping %.2fs", retry_after)
             time.sleep(retry_after + 0.25)
             continue
         log.error("Discord POST failed (%s) to %s: %s", resp.status_code, chan_id, resp.text[:300])
-        return False
+        return None
+    return None
+
+
+def mark_discord_embed_cleared(
+    session: requests.Session,
+    chan_id: str,
+    msg_id: str,
+    now_iso: str,
+    duration_str: str,
+    dry_run: bool = False,
+) -> bool:
+    """Edits an existing alert embed to green [CLEARED] while preserving its attached mini-map."""
+    if dry_run:
+        log.info("[DRY-RUN EDIT CLEARED -> %s/%s] Active=%s", chan_id, msg_id, duration_str)
+        return True
+
+    url = f"{DISCORD_API_BASE}/channels/{chan_id}/messages/{msg_id}"
+    headers = {
+        "Authorization": f"Bot {DISCORD_TOKEN}",
+        "User-Agent": DISCORD_USER_AGENT,
+    }
+
+    try:
+        get_resp = session.get(url, headers=headers, timeout=15)
+        if get_resp.status_code == 404:
+            log.warning("Original alert message %s not found (404); skipping edit.", msg_id)
+            return False
+        if get_resp.status_code != 200:
+            log.warning("Failed to fetch message %s for clear edit (HTTP %s)", msg_id, get_resp.status_code)
+            return False
+
+        orig = get_resp.json()
+        embeds = orig.get("embeds") or []
+        if not embeds:
+            return False
+        orig_embed = embeds[0]
+        orig_title = str(orig_embed.get("title") or "TRAFFIC ALERT")
+        if orig_title.startswith("[CLEARED]"):
+            return True
+
+        clean_title = re.sub(r"^\[(?:ESCALATED|CLEARED)\]\s*", "", orig_title)
+        new_fields: list[dict] = []
+        for fld in orig_embed.get("fields") or []:
+            fname = str(fld.get("name", ""))
+            if fname == "Resolution":
+                continue
+            if fname == "Severity":
+                new_fields.append({"name": "Severity", "value": "CLEARED", "inline": True})
+            else:
+                new_fields.append({
+                    "name": fname,
+                    "value": str(fld.get("value", "")),
+                    "inline": bool(fld.get("inline", False)),
+                })
+
+        if len(new_fields) < 25:
+            new_fields.append({
+                "name": "Resolution",
+                "value": f"Cleared: {format_time_pt(now_iso)}\nActive: {duration_str}",
+                "inline": True,
+            })
+
+        updated_embed: dict = {
+            "title": f"[CLEARED] {clean_title}"[:256],
+            "color": 0x22C55E,
+            "fields": new_fields,
+            "timestamp": now_iso,
+        }
+        if orig_embed.get("description"):
+            updated_embed["description"] = orig_embed["description"]
+
+        # Preserve attached mini-map by omitting 'attachments' in the PATCH JSON body
+        if any(a.get("filename") == "minimap.png" for a in (orig.get("attachments") or [])):
+            updated_embed["image"] = {"url": "attachment://minimap.png"}
+
+        for _ in range(3):
+            patch_resp = session.patch(
+                url,
+                headers={**headers, "Content-Type": "application/json"},
+                json={"embeds": [updated_embed]},
+                timeout=15,
+            )
+            if patch_resp.status_code in (200, 204):
+                return True
+            if patch_resp.status_code == 429:
+                retry_after = float(patch_resp.json().get("retry_after", 2.0))
+                time.sleep(retry_after + 0.25)
+                continue
+            log.warning("Discord PATCH failed (%s) for %s: %s", patch_resp.status_code, msg_id, patch_resp.text[:250])
+            return False
+    except Exception as exc:
+        log.warning("Error editing cleared alert %s: %s", msg_id, exc)
     return False
+
+
+def post_cleared_reply(
+    session: requests.Session,
+    chan_id: str,
+    msg_id: str,
+    info: dict,
+    now_iso: str,
+    duration_str: str,
+    dry_run: bool = False,
+) -> bool:
+    """Posts a compact green reply referencing the original alert when conditions clear."""
+    cat_lbl = CATEGORY_META.get(info.get("icon_category", ""), ("TRAFFIC ALERT", 0))[0]
+    road_lbl = info.get("road_label") or info.get("corridor") or "Las Vegas"
+    corridor_txt = info.get("corridor") or road_lbl
+    area_txt = info.get("area_zip") or info.get("zip_code") or "Las Vegas"
+
+    embed = {
+        "title": f"[CLEARED] {cat_lbl} | {road_lbl}"[:256],
+        "description": f"**{corridor_txt}** ({area_txt}) is no longer reported in TomTom's live feed.",
+        "color": 0x22C55E,
+        "fields": [
+            {"name": "Cleared", "value": format_time_pt(now_iso), "inline": True},
+            {"name": "Active Duration", "value": duration_str, "inline": True},
+        ],
+        "timestamp": now_iso,
+    }
+    return bool(
+        post_discord_embed(
+            session,
+            embed,
+            target_channel_id=chan_id,
+            allowed_mentions={"parse": [], "replied_user": False},
+            message_reference={"message_id": msg_id, "fail_if_not_exists": False},
+            dry_run=dry_run,
+        )
+    )
+
+
+def process_cleared_incidents(
+    session: requests.Session,
+    conn: sqlite3.Connection,
+    raw_incident_ids: set[str],
+    now_iso: str,
+    dry_run: bool = False,
+) -> tuple[int, bool]:
+    """
+    Detects incidents absent from TomTom's live feed for CLEAR_MISS_THRESHOLD consecutive
+    polls and updates Discord per CLEAR_ALERT_MODE. Skips clearing on empty responses.
+    """
+    if not raw_incident_ids:
+        log.warning("Skipping clear check: TomTom returned 0 raw incidents.")
+        return 0, False
+
+    rows = conn.execute(
+        """
+        SELECT incident_id, message_id, channel_id, road_label, corridor,
+               area_zip, icon_category, zip_code, first_seen, miss_count
+        FROM seen_incidents
+        WHERE is_cleared = 0
+        """
+    ).fetchall()
+    if not rows:
+        return 0, False
+
+    db_dirty = False
+    groups: dict[str, list[dict]] = {}
+
+    for row in rows:
+        inc_id, msg_id, chan_id, road_lbl, corridor, area_zip, icon_cat, zip_code, first_seen, miss_cnt = row
+        cur_miss = int(miss_cnt or 0)
+        if inc_id in raw_incident_ids:
+            new_miss = 0
+            if not dry_run:
+                if cur_miss != 0:
+                    conn.execute(
+                        "UPDATE seen_incidents SET miss_count = 0, last_seen = ? WHERE incident_id = ?",
+                        (now_iso, inc_id),
+                    )
+                    db_dirty = True
+                else:
+                    conn.execute(
+                        "UPDATE seen_incidents SET last_seen = ? WHERE incident_id = ?",
+                        (now_iso, inc_id),
+                    )
+        else:
+            new_miss = cur_miss + 1
+            if not dry_run:
+                conn.execute(
+                    "UPDATE seen_incidents SET miss_count = ? WHERE incident_id = ?",
+                    (new_miss, inc_id),
+                )
+                db_dirty = True
+
+        gkey = str(msg_id) if msg_id else f"__nomsg__:{inc_id}"
+        groups.setdefault(gkey, []).append({
+            "incident_id": inc_id,
+            "message_id": msg_id,
+            "channel_id": chan_id,
+            "road_label": road_lbl,
+            "corridor": corridor,
+            "area_zip": area_zip,
+            "icon_category": icon_cat,
+            "zip_code": zip_code,
+            "first_seen": first_seen,
+            "new_miss": new_miss,
+        })
+
+    if not dry_run:
+        conn.commit()
+
+    cleared_count = 0
+    for items in groups.values():
+        if not all(item["new_miss"] >= CLEAR_MISS_THRESHOLD for item in items):
+            continue
+        rep = items[0]
+        msg_id = rep["message_id"]
+        chan_id = rep["channel_id"] or CHANNEL_ID
+        duration_str = format_duration_between(rep["first_seen"], now_iso)
+
+        if msg_id and chan_id and CLEAR_ALERT_MODE != "none":
+            if CLEAR_ALERT_MODE in {"edit", "both"}:
+                mark_discord_embed_cleared(session, chan_id, msg_id, now_iso, duration_str, dry_run=dry_run)
+            if CLEAR_ALERT_MODE in {"reply", "both"}:
+                post_cleared_reply(session, chan_id, msg_id, rep, now_iso, duration_str, dry_run=dry_run)
+            time.sleep(0.5)
+
+        if not dry_run:
+            for item in items:
+                conn.execute(
+                    "UPDATE seen_incidents SET is_cleared = 1, cleared_at = ? WHERE incident_id = ?",
+                    (now_iso, item["incident_id"]),
+                )
+            db_dirty = True
+        cleared_count += 1
+        log.info(
+            "Cleared alert: %s (%s) | active=%s | mode=%s",
+            rep["road_label"] or rep["incident_id"], rep["zip_code"] or "LV", duration_str, CLEAR_ALERT_MODE,
+        )
+
+    if not dry_run and cleared_count > 0:
+        conn.commit()
+
+    return cleared_count, db_dirty
 
 
 # ---------------------------------------------------------------------------
@@ -1507,7 +1905,6 @@ def send_commute_watch_alert(
         trip_title = "to Work"
         corridor_label = "Summerlin Pkwy / CC-215 South"
 
-    # 1. Pinned CC-215 live route (with graceful fallback to unconstrained if rejected)
     used_waypoints = bool(waypoints_ll)
     primary_route = None
     unconstrained_routes: list[dict] = []
@@ -1527,7 +1924,6 @@ def send_commute_watch_alert(
             log.warning("Pinned waypoint route failed (%s); falling back to dynamic fastest.", exc)
             used_waypoints = False
 
-    # 2. Unconstrained fastest live routes (gives alternatives & catches faster bypasses)
     try:
         unconstrained_routes = fetch_orbis_routes_v3(
             session, origin_ll, dest_ll,
@@ -1549,7 +1945,6 @@ def send_commute_watch_alert(
     else:
         alt_routes = unconstrained_routes[:2]
 
-    # 3. Historical baseline for typical leave time (4:30 PM PT outbound / 2:00 AM PT return)
     planned_iso = _next_departure_rfc3339(dep_hh, dep_mm, allowed_days)
     typical_min = None
     try:
@@ -1583,7 +1978,6 @@ def send_commute_watch_alert(
             if min_speed_mph is None or mph < min_speed_mph:
                 min_speed_mph = mph
 
-    # Cross-match active incidents within 0.25 mi of route polyline
     corridor_hits: list[str] = []
     if route_coords:
         for inc in active_incidents:
@@ -1676,7 +2070,7 @@ def send_commute_watch_alert(
         if dm_id:
             target_chan = dm_id
 
-    ok = post_discord_embed(
+    ok = bool(post_discord_embed(
         session, embed,
         image_bytes=commute_map_bytes,
         image_filename="commute_map.png",
@@ -1685,11 +2079,10 @@ def send_commute_watch_alert(
         content=mention_content,
         allowed_mentions=allowed_mentions,
         dry_run=dry_run,
-    )
-    # Fallback to main channel if DM failed (e.g., user disabled DMs from server members)
+    ))
     if not ok and target_chan != CHANNEL_ID and CHANNEL_ID:
         log.warning("DM send failed; falling back to server channel %s", CHANNEL_ID)
-        ok = post_discord_embed(
+        ok = bool(post_discord_embed(
             session, embed,
             image_bytes=commute_map_bytes,
             image_filename="commute_map.png",
@@ -1698,7 +2091,7 @@ def send_commute_watch_alert(
             content=mention_content,
             allowed_mentions=allowed_mentions,
             dry_run=dry_run,
-        )
+        ))
     return ok, db_dirty
 
 
@@ -1724,6 +2117,11 @@ def run_poll_cycle(
     dump_route: bool = False,
 ) -> None:
     raw_incidents = fetch_tomtom_incidents(session)
+    raw_incident_ids = {
+        str((inc.get("properties") or {}).get("id"))
+        for inc in raw_incidents
+        if (inc.get("properties") or {}).get("id")
+    }
     incidents = merge_bidirectional_incidents(raw_incidents)
 
     now_pt = datetime.now(VEGAS_TZ)
@@ -1819,8 +2217,12 @@ def run_poll_cycle(
             mag_upgraded = SEVERITY_RANK.get(magnitude, 0) > SEVERITY_RANK.get(prev_mag, 0)
             delay_jumped = (delay_sec - int(prev_delay or 0)) >= ESCALATION_DELAY_JUMP_SEC
             if not (mag_upgraded or delay_jumped):
-                for mid in merged_ids:
-                    conn.execute("UPDATE seen_incidents SET last_seen = ? WHERE incident_id = ?", (now_iso, mid))
+                if not dry_run:
+                    for mid in merged_ids:
+                        conn.execute(
+                            "UPDATE seen_incidents SET last_seen = ?, miss_count = 0 WHERE incident_id = ?",
+                            (now_iso, mid),
+                        )
                 continue
             is_escalation = True
 
@@ -1847,6 +2249,11 @@ def run_poll_cycle(
     for is_priority, _, inc, geo, lat, lon, is_escalation in candidates:
         props = inc["properties"]
         geom = inc.get("geometry") or {}
+        both_dirs = bool(inc.get("_both_directions", False))
+        direction = compute_travel_direction(geom)
+        _, corridor_txt = resolve_corridor_strings(props, geo, both_dirs, direction)
+        area_zip_txt = f"{geo['area']}, {geo['city']} ({geo['zip']})" if geo["area"] != geo["city"] else f"{geo['city']} ({geo['zip']})"
+
         icon_cat = props.get("iconCategory", "unknown")
         magnitude = props.get("magnitudeOfDelay", "unknown")
         delay_sec = int(props.get("delayInSeconds") or 0)
@@ -1862,29 +2269,59 @@ def run_poll_cycle(
             has_minimap=bool(minimap_bytes),
             flow_info=flow_info,
         )
-        if post_discord_embed(session, embed, minimap_bytes=minimap_bytes, dry_run=dry_run):
+        msg_id = post_discord_embed(session, embed, minimap_bytes=minimap_bytes, dry_run=dry_run)
+        if msg_id:
             posted += 1
+            stored_msg_id = None if msg_id in {"dry-run", "posted"} else msg_id
             if not dry_run:
                 for mid in (inc.get("_merged_ids") or [props["id"]]):
                     conn.execute(
                         """
                         INSERT INTO seen_incidents
-                            (incident_id, icon_category, magnitude, delay_sec, zip_code, road_label, first_seen, last_seen, post_count)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                            (incident_id, icon_category, magnitude, delay_sec, zip_code, road_label,
+                             first_seen, last_seen, post_count, channel_id, message_id,
+                             corridor, area_zip, miss_count, is_cleared, cleared_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, 0, NULL)
                         ON CONFLICT(incident_id) DO UPDATE SET
                             magnitude = excluded.magnitude,
                             delay_sec = excluded.delay_sec,
                             zip_code = excluded.zip_code,
+                            road_label = excluded.road_label,
                             last_seen = excluded.last_seen,
-                            post_count = seen_incidents.post_count + 1
+                            post_count = seen_incidents.post_count + 1,
+                            channel_id = COALESCE(excluded.channel_id, seen_incidents.channel_id),
+                            message_id = COALESCE(excluded.message_id, seen_incidents.message_id),
+                            corridor = excluded.corridor,
+                            area_zip = excluded.area_zip,
+                            miss_count = 0,
+                            is_cleared = 0,
+                            cleared_at = NULL
                         """,
-                        (mid, icon_cat, magnitude, delay_sec, geo["zip"], road_label, now_iso, now_iso),
+                        (
+                            mid, icon_cat, magnitude, delay_sec, geo["zip"], road_label,
+                            now_iso, now_iso, CHANNEL_ID, stored_msg_id, corridor_txt, area_zip_txt,
+                        ),
                     )
                 db_dirty = True
             time.sleep(0.7)
 
-    conn.commit()
-    pruned = prune_old_incidents(conn)
+    if not dry_run:
+        conn.commit()
+
+    # 5. Cleared-Condition Updates (edits/replies once absent >= CLEAR_MISS_THRESHOLD polls)
+    cleared, clear_dirty = process_cleared_incidents(session, conn, raw_incident_ids, now_iso, dry_run=dry_run)
+    if clear_dirty:
+        db_dirty = True
+
+    # 6. Dynamic Presence Status Update (reflects active alerts vs All Clear)
+    active_row = conn.execute(
+        "SELECT COUNT(DISTINCT COALESCE(message_id, incident_id)) FROM seen_incidents WHERE is_cleared = 0"
+    ).fetchone()
+    active_count = int(active_row[0]) if active_row else 0
+    if not dry_run:
+        update_presence_status(active_count)
+
+    pruned = prune_old_incidents(conn) if not dry_run else 0
     if pruned > 0:
         db_dirty = True
 
@@ -1892,13 +2329,13 @@ def run_poll_cycle(
         sync_db_to_azure(conn)
 
     log.info(
-        "Poll complete | raw=%d | merged=%d | qualified=%d | posted=%d | pruned=%d | next_sleep=%ds",
-        len(raw_incidents), len(incidents), len(candidates), posted, pruned, current_poll_interval(),
+        "Poll complete | raw=%d | merged=%d | qualified=%d | posted=%d | cleared=%d | active=%d | pruned=%d | next_sleep=%ds",
+        len(raw_incidents), len(incidents), len(candidates), posted, cleared, active_count, pruned, current_poll_interval(),
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Las Vegas Real-Time Commute Traffic Bot (V6)")
+    parser = argparse.ArgumentParser(description="Las Vegas Real-Time Commute Traffic Bot (V7)")
     parser.add_argument("--once", action="store_true", help="Run one poll cycle and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and render without posting to Discord.")
     parser.add_argument("--limit", type=int, default=0, help="Cap real-time alerts posted in a single cycle.")
@@ -1928,9 +2365,12 @@ def main() -> None:
 
     session = requests.Session()
     log.info(
-        "Las Vegas Commute Bot V6 started | delivery=%s | outbound=%s PT (Mon-Fri) | return=%s PT (Tue-Sat) | dry_run=%s",
-        COMMUTE_DELIVERY, COMMUTE_ALERT_TIME_PT, RETURN_ALERT_TIME_PT, args.dry_run,
+        "Las Vegas Commute Bot V7 started | delivery=%s | clear_mode=%s (miss>=%d) | outbound=%s PT (Mon-Fri) | return=%s PT (Tue-Sat) | dry_run=%s",
+        COMMUTE_DELIVERY, CLEAR_ALERT_MODE, CLEAR_MISS_THRESHOLD, COMMUTE_ALERT_TIME_PT, RETURN_ALERT_TIME_PT, args.dry_run,
     )
+
+    if not args.once and not args.dry_run:
+        start_presence_thread()
 
     try:
         while True:

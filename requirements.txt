@@ -3,3 +3,4 @@ python-dotenv>=1.0.1
 azure-storage-blob>=12.23.0
 pillow>=10.4.0
 mapbox-vector-tile>=2.3.0
+discord.py>=2.4.0
