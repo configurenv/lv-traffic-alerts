@@ -1,0 +1,5 @@
+requests>=2.32.0
+python-dotenv>=1.0.1
+azure-storage-blob>=12.23.0
+pillow>=10.4.0
+mapbox-vector-tile>=2.3.0

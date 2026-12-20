@@ -1,0 +1,16 @@
+.env
+.env.*
+.git
+.venv
+venv
+__pycache__
+data/
+*.db
+*.db-wal
+*.db-shm
+sample_*.json
+AGENT_CONTEXT_PACK.md
+llms.txt
+tree.txt
+build_alerts_context.py
+dump_tomtom_json.py

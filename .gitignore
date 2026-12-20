@@ -1,0 +1,12 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+data/
+__pycache__/
+.venv/
+venv/
+sample_*.json
+AGENT_CONTEXT_PACK.md
+llms.txt
+tree.txt
